@@ -36,7 +36,7 @@ export class Signal<T> implements WritableSignal<T> {
 
 	protected value: T;
 
-	private readonly invalidators = new Set<Invalidator>();
+	private readonly invalidators = new Map<Subscriber<T>, Invalidator[]>();
 	private readonly subscribers = new Set<Subscriber<T>>();
 
 	private readonly starters = new Set<Starter<this>>();
@@ -54,7 +54,7 @@ export class Signal<T> implements WritableSignal<T> {
 			for (const starter of this.starters) this.invokeStarter(starter);
 		} else {
 			this.startedValue = false;
-			for (const stopper of this.stoppers) stopper();
+			this.invokeStoppers();
 		}
 	}
 
@@ -131,20 +131,37 @@ export class Signal<T> implements WritableSignal<T> {
 		return this.value;
 	}
 
-	/** notify all subscribers with the current value & run queued invalidators. */
+	/**
+	 * run pending invalidators, then notify all subscribers with the current
+	 * value.
+	 *
+	 * subscribers added while notifying are only notified of later updates.
+	 */
 	public trigger() {
-		for (const invalidator of this.invalidators) void invalidator();
+		const subscribers = [...this.subscribers];
 
-		for (const subscriber of this.subscribers)
+		for (const subscriber of subscribers)
+			this.consumeInvalidators(subscriber);
+
+		for (const subscriber of subscribers) {
+			if (!this.subscribers.has(subscriber)) continue;
+
 			this.invokeSubscriber(subscriber);
+
+			// it may have been unsubscribed while being invoked, in which case
+			// nothing else would run the invalidator it just returned
+			if (!this.subscribers.has(subscriber))
+				this.consumeInvalidators(subscriber);
+		}
 	}
 
 	/**
 	 * subscribe & receive an immediate call with the current value, then on
 	 * updates.
 	 *
-	 * @param onValue - subscriber receiving values; may return an invalidator
-	 * @returns unsubscriber
+	 * @param onValue - subscriber receiving values; may return an invalidator,
+	 *   which runs once, before the next call or on unsubscribe
+	 * @returns unsubscriber that also runs the last invalidator
 	 */
 	public subscribe(onValue: (v: T) => void) {
 		this.invokeSubscriber(onValue);
@@ -156,17 +173,22 @@ export class Signal<T> implements WritableSignal<T> {
 	 * subscribe for future updates only (no immediate call).
 	 *
 	 * @param onNextValue - subscriber for subsequent values; may return an
-	 *   invalidator
-	 * @returns unsubscriber
+	 *   invalidator, which runs once, before the next call or on unsubscribe
+	 * @returns unsubscriber that also runs the last invalidator
 	 */
 	public subscribeSoon(onNextValue: (v: T) => void) {
 		this.subscribers.add(onNextValue);
 
 		if (this.subscribed) this.started = true;
 
+		let unsubscribed = false;
 		/** @type {Unsubscriber} */
 		const unsubscribe: Unsubscriber = () => {
+			if (unsubscribed) return;
+			unsubscribed = true;
+
 			this.subscribers.delete(onNextValue);
+			this.consumeInvalidators(onNextValue);
 
 			if (!this.subscribed) this.started = false;
 		};
@@ -178,7 +200,7 @@ export class Signal<T> implements WritableSignal<T> {
 	 * subscribe to start events. if already started, invokes immediately.
 	 *
 	 * @param onStart - starter receiving a bound handle to this signal; may
-	 *   return a stopper
+	 *   return a stopper, which runs once, on the next stop
 	 * @returns unsubscriber for the start listener
 	 */
 	public subscribeStart(onStart: Starter<this>) {
@@ -190,7 +212,8 @@ export class Signal<T> implements WritableSignal<T> {
 	/**
 	 * subscribe to future start events (no immediate call).
 	 *
-	 * @param onNextStart - starter to register
+	 * @param onNextStart - starter to register; may return a stopper, which
+	 *   runs once, on the next stop
 	 * @returns unsubscriber for the start listener
 	 */
 	public subscribeStartSoon(onNextStart: Starter<this>) {
@@ -204,7 +227,7 @@ export class Signal<T> implements WritableSignal<T> {
 	/**
 	 * subscribe to stop events. if not started, invokes immediately.
 	 *
-	 * @param onStop - stopper to run when the signal stops
+	 * @param onStop - stopper to run every time the signal stops
 	 * @returns unsubscriber for the stop listener
 	 */
 	public subscribeStop(onStop: () => void) {
@@ -216,7 +239,7 @@ export class Signal<T> implements WritableSignal<T> {
 	/**
 	 * subscribe to future stop events (no immediate call).
 	 *
-	 * @param onNextStop - stopper to register
+	 * @param onNextStop - stopper to run every time the signal stops
 	 * @returns unsubscriber for the stop listener
 	 */
 	public subscribeStopSoon(onNextStop: () => void) {
@@ -228,12 +251,20 @@ export class Signal<T> implements WritableSignal<T> {
 	}
 
 	protected flush() {
-		for (const invalidator of this.invalidators) void invalidator();
-		for (const stopper of this.stoppers) stopper();
+		for (const subscriber of this.invalidators.keys())
+			this.consumeInvalidators(subscriber);
+		this.invokeStoppers();
 		this.subscribers.clear();
+
+		// stoppers may have set the signal, leaving behind new invalidators
+		for (const subscriber of this.invalidators.keys())
+			this.consumeInvalidators(subscriber);
 	}
 
-	/** clear all listeners & release the current value for gc. */
+	/**
+	 * run pending invalidators & stoppers, clear all subscribers, & release the
+	 * current value for gc.
+	 */
 	public destroy() {
 		this.flush();
 		// clear the value to allow GC
@@ -319,23 +350,44 @@ export class Signal<T> implements WritableSignal<T> {
 	}
 
 	private invokeSubscriber(subscriber: Subscriber<T>) {
+		this.consumeInvalidators(subscriber);
+
 		const maybeInvalidator = subscriber(this.get());
 		const invalidator = coerceInvalidator(maybeInvalidator);
-		if (invalidator)
-			this.invalidators.add(() => {
-				void invalidator();
-				this.invalidators.delete(invalidator);
-			});
+		if (!invalidator) return;
+
+		// there may already be one pending if `subscriber` set the signal, since
+		// it would've been invoked again before returning
+		const pending = this.invalidators.get(subscriber);
+		if (pending) pending.push(invalidator);
+		else this.invalidators.set(subscriber, [invalidator]);
+	}
+
+	private consumeInvalidators(subscriber: Subscriber<T>) {
+		const pending = this.invalidators.get(subscriber);
+		if (!pending) return;
+
+		this.invalidators.delete(subscriber);
+		for (const invalidator of pending) void invalidator();
 	}
 
 	private invokeStarter(starter: Starter<this>) {
 		const maybeStopper = starter(bondage(this));
 		const stopper = coerceInvalidator(maybeStopper);
-		if (some(stopper))
-			this.stoppers.add(() => {
+		if (some(stopper)) {
+			const consumeStopper = () => {
+				this.stoppers.delete(consumeStopper);
 				void stopper();
-				this.stoppers.delete(stopper);
-			});
+			};
+			this.stoppers.add(consumeStopper);
+		}
+	}
+
+	private invokeStoppers() {
+		// iterate over a copy, since a stopper may start the signal again, which
+		// adds new stoppers that are meant for the next stop
+		for (const stopper of [...this.stoppers])
+			if (this.stoppers.has(stopper)) stopper();
 	}
 
 	/**
